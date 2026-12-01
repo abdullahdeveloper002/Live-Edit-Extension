@@ -301,6 +301,7 @@
     let editing = null;        // element being typed into
     let drag = null;           // the item being dragged to a new place
     let swallowClick = false;  // the click that ends a drag must not select or start typing
+    let dragMode = false;      // the Drag button is on: pressing on the page drags things
     let pendingRender = false; // a full re-render waits until typing ends
     let selected = null;
     let selSel = '';
@@ -313,7 +314,7 @@
                 if (isOurs(el)) continue;
                 // never rewrite the text being typed; styles on the typed element itself are fine
                 if (editing && (content ? editing.contains(el) || el.contains(editing) : el !== editing && editing.contains(el))) continue;
-                if (drag && drag.started && el === drag.el && c.name === MOVE) continue; // it follows the mouse until it is dropped
+                if (drag && drag.started && el === drag.el && (c.name === MOVE || c.name === 'opacity')) continue; // being dragged
                 try { applyOne(el, c); } catch { /* skip a broken change, keep going */ }
             }
         }
@@ -357,7 +358,8 @@
     let lastT = 0;
     const nextT = () => (lastT = Math.max(Date.now(), lastT + 1, ...state.map((c) => (c.t || 0) + 1)));
 
-    function commit(changes, msg, group) {
+    // absorb: older changes that this one takes over (Undo brings them back)
+    function commit(changes, msg, group, absorb = []) {
         for (const c of changes) c.page = c.page || (allPages ? '*' : location.pathname);
         if (changes.every((c) => state.some((x) => keyOf(x) === keyOf(c) && x.value === c.value))) {
             if (msg) log(msg);
@@ -367,7 +369,8 @@
         const top = history[history.length - 1];
         const merge = !!group && !!top && top.kind === 'set' && top.group === group; // one undo step per field edit
         const t = merge ? top.t : nextT();
-        const replaced = [];
+        const replaced = absorb.filter((x) => state.includes(x));
+        state = state.filter((x) => !replaced.includes(x));
         for (const c of changes) {
             c.t = t;
             const k = keyOf(c);
@@ -934,9 +937,12 @@ input::placeholder{color:#94a3b8;opacity:1}
 .tbtn:hover{background:#f1f5f9;color:#0f172a}
 .tbtn.on{background:#eef2ff;color:#4338ca}
 .tbtn:disabled{opacity:.35;cursor:default;background:none}
-.tbtn.grab{cursor:grab;touch-action:none}
 .tb.away{opacity:0;pointer-events:none}
 .cover{position:fixed;inset:0;z-index:2147483645;cursor:grabbing}
+.hover.drop{outline:2px dashed #4f46e5;outline-offset:-2px;background:rgba(79,70,229,.05)}
+.dropline{position:fixed;top:0;left:0;z-index:2147483646;background:#4f46e5;border-radius:3px;box-shadow:0 0 0 2px #fff;pointer-events:none}
+.ghost{position:fixed;top:0;left:0;z-index:2147483647;pointer-events:none;display:flex;flex-direction:column;gap:2px;padding:7px 11px;background:#0f172a;color:#fff;border-radius:9px;font-size:12px;font-weight:600;line-height:1.35;white-space:nowrap;box-shadow:0 8px 20px rgba(15,23,42,.25)}
+.ghost span{font-size:11px;font-weight:400;color:#cbd5e1}
 .tbtn.danger{color:#dc2626}.tbtn.danger:hover{background:#fef2f2}
 .tbtn.name{font-weight:600;color:#0f172a;gap:8px}
 .tbtn.b{font-weight:700;font-size:14px}.tbtn.i{font-style:italic;font-size:14px}.tbtn.u{text-decoration:underline;font-size:14px}
@@ -1104,6 +1110,8 @@ input::placeholder{color:#94a3b8;opacity:1}
         const picked = h('div', { class: 'box picked hidden' });
         const toolbar = h('div', { class: 'tb hidden' });
         const cover = h('div', { class: 'cover hidden' }); // over the page while dragging, so the site doesn't react
+        const line = h('div', { class: 'dropline hidden' }); // where a dragged item will go
+        const ghost = h('div', { class: 'ghost hidden' });   // follows the mouse while dragging
         toolbar.addEventListener('mousedown', (e) => { if (!e.target.closest('input')) e.preventDefault(); }); // keep typing focus
         const sideSeg = h('div', { class: 'seg' });
         const editSwitch = h('button', { class: 'switch', role: 'switch', title: 'Turn editing on or off', onclick: () => setEditMode(!editMode) }, h('span', { class: 'knob' }));
@@ -1145,11 +1153,11 @@ input::placeholder{color:#94a3b8;opacity:1}
             if (pop && !pop.el.contains(e.target) && !pop.anchor.contains(e.target)) closePopover();
         });
 
-        root.append(hover, picked, toolbar, cover, panel, edge, toast);
+        root.append(hover, picked, toolbar, cover, line, ghost, panel, edge, toast);
         document.documentElement.append(host);
         initResize(handle);
         return {
-            host, root, panel, edge, hover, hoverTag, picked, toolbar, cover, sideSeg, editSwitch, editTitle, editText,
+            host, root, panel, edge, hover, hoverTag, picked, toolbar, cover, line, ghost, sideSeg, editSwitch, editTitle, editText,
             tabs, body, status, btnSave, btnUndo, btnRedo, btnReset, btnDownload, toast,
         };
     }
@@ -1507,15 +1515,13 @@ input::placeholder{color:#94a3b8;opacity:1}
             if (bgUrls.length) items.push(btn('Download image', () => downloadImages(bgUrls.map((url) => ({ url, el }))), '', 'Download the background image'));
         }
         if (!isBody) {
-            // hold and drag to place it anywhere (also works while typing in it)
-            const moveBtn = btn('Move', () => say('Hold Move and drag to place it anywhere. Arrow keys move it a little.'), 'grab', 'Hold and drag to move it anywhere');
-            moveBtn.addEventListener('pointerdown', (e) => {
-                if (e.button === 0 && !drag) drag = { el, p0x: e.clientX, p0y: e.clientY, started: false };
-            });
-            items.push(sep(), moveBtn,
+            items.push(sep(),
                 btn('Up', () => move(el, -1), '', 'Move up', !el.previousElementSibling),
                 btn('Down', () => move(el, 1), '', 'Move down', !el.nextElementSibling),
                 btn('Duplicate', () => duplicate(el), '', 'Make a copy'),
+                // click to turn dragging on: then drag anything on the page; click again (or Esc) to stop
+                btn('Drag', () => setDragMode(!dragMode), dragMode ? 'on' : '',
+                    dragMode ? 'Stop dragging (Esc)' : 'Click, then drag anything on the page to move it'),
                 btn('Delete', () => deleteSelected(), 'danger', 'Delete (Del key)'));
         }
         tb.replaceChildren(...items.filter(Boolean));
@@ -1607,14 +1613,16 @@ input::placeholder{color:#94a3b8;opacity:1}
     }
 
     // ---------------------------------------------------------------- element actions
-    function structural(box, mutate, what, label) {
-        if (!box || box === document.documentElement) return;
+    // Changes the page's structure inside one or more areas (boxes), and records their new content.
+    function structural(box, mutate, what, label, absorb = []) {
+        const boxes = (Array.isArray(box) ? box : [box]).filter((b) => b && b !== document.documentElement);
+        if (!boxes.length) return;
         if (editing) { editing.blur(); stopEditing(); }
-        const sel = selectorFor(box);
-        remember(box, { type: 'html' }); // keep the original for undo / reset
+        const sels = boxes.map((b) => selectorFor(b));
+        for (const b of boxes) remember(b, { type: 'html' }); // keep the original for undo / reset
         const after = mutate();            // change the page now
-        HTML_DONE.set(box, { value: box.innerHTML, out: box.innerHTML });
-        commit([{ type: 'html', sel, value: box.innerHTML, label, what }], null);
+        for (const b of boxes) HTML_DONE.set(b, { value: b.innerHTML, out: b.innerHTML });
+        commit(boxes.map((b, i) => ({ type: 'html', sel: sels[i], value: b.innerHTML, label, what, ...(i ? { aux: true } : {}) })), null, null, absorb);
         if (after && after.isConnected) select(after);
     }
 
@@ -1719,6 +1727,32 @@ input::placeholder{color:#94a3b8;opacity:1}
     const cantMove = (el) => say(nameOf(el) + ' can’t be moved. Try the area around it.');
     const moveChange = (el, sel, value) => ({ ...cssChange(el, sel, MOVE, value), what: 'Moved' });
 
+    // The Drag button: while it is on, pressing on the page drags things and the mouse shows a hand.
+    // The hand comes from a style sheet LiveEdit adds to the page only while Drag is on.
+    let dragSheet = null;
+    function setDragMode(on) {
+        on = !!on && !!ui;
+        if (dragMode === on) return;
+        dragMode = on;
+        if (!dragSheet) {
+            try {
+                dragSheet = new CSSStyleSheet();
+                dragSheet.replaceSync('html, html * { cursor: grab !important; } liveedit-panel { cursor: auto !important; }');
+            } catch { dragSheet = null; }
+        }
+        if (dragSheet) {
+            try {
+                const others = [...document.adoptedStyleSheets].filter((s) => s !== dragSheet);
+                document.adoptedStyleSheets = on ? [...others, dragSheet] : others;
+            } catch { /* this browser can't show the hand; dragging still works */ }
+        }
+        if (on && editing) { editing.blur(); stopEditing(); }
+        if (on) say('Drag is on: drag anything to move it. Hold Alt to place it freely. Click Drag again to stop.');
+        else hideToast();
+        renderToolbar();
+    }
+
+    // Dragging puts the item into the page's layout (a blue line shows where). Holding Alt places it freely instead.
     function startDrag() {
         const d = drag;
         const el = d.el;
@@ -1726,35 +1760,66 @@ input::placeholder{color:#94a3b8;opacity:1}
         if (el !== selected) select(el);
         if (selected !== el) return false;
         closePopover();
-        const info = prepareMove(el, selSel);
-        if (!info) { cantMove(el); return false; }
+        const info = prepareMove(el, selSel); // null: it can still go into the layout, just not placed freely
         d.sel = selSel;
-        d.m = info.m;
-        d.sx = info.sx;
-        d.sy = info.sy;
-        d.extra = info.extra;
-        d.x = d.x0 = info.m.x.px;
-        d.y = d.y0 = info.m.y.px;
-        d.before = { move: keepStyle(el, MOVE), display: keepStyle(el, 'display'), transition: keepStyle(el, 'transition') };
-        remember(el, { type: 'css', name: MOVE }); // the original, for Undo and Put back
-        for (const c of info.extra) { remember(el, c); el.style.setProperty(c.name, c.value, 'important'); }
+        d.canFree = !!info;
+        d.m = info ? info.m : null;
+        d.sx = info ? info.sx : 1;
+        d.sy = info ? info.sy : 1;
+        d.extra = info ? info.extra : [];
+        d.x = d.x0 = info ? info.m.x.px : 0;
+        d.y = d.y0 = info ? info.m.y.px : 0;
+        d.before = {
+            move: keepStyle(el, MOVE), display: keepStyle(el, 'display'),
+            transition: keepStyle(el, 'transition'), opacity: keepStyle(el, 'opacity'),
+        };
+        if (info) remember(el, { type: 'css', name: MOVE }); // the original, for Undo and Put back
+        for (const c of d.extra) { remember(el, c); el.style.setProperty(c.name, c.value, 'important'); }
         el.style.setProperty('transition', 'none', 'important'); // follow the mouse without delay
         const r = el.getBoundingClientRect();
         d.L0 = r.left;
         d.T0 = r.top;
         d.fixed = isFixed(el);
         d.started = true;
+        d.free = true;
+        setFree(d, false);
+        ui.ghost.replaceChildren(h('b', {}, nameOf(el)), d.canFree ? h('span', {}, 'Hold Alt to place it freely') : null);
         ui.cover.classList.remove('hidden');
         ui.toolbar.classList.add('away');
         d.raf = requestAnimationFrame(autoScroll);
         return true;
     }
 
-    // Put the item under the mouse. Measuring each time keeps it there even if the page scrolls meanwhile.
+    // Switch between "into the layout" (it waits, faded, in its place) and "freely" (it follows the mouse).
+    function setFree(d, free) {
+        if (d.free === free) return;
+        d.free = free;
+        const el = d.el;
+        if (free) {
+            putStyle(el, 'opacity', d.before.opacity);
+            d.spot = null;
+            showSpot(null);
+        } else {
+            putStyle(el, MOVE, d.before.move);
+            d.x = d.x0;
+            d.y = d.y0;
+            el.style.setProperty('opacity', '0.4', 'important');
+        }
+        ui.ghost.classList.toggle('hidden', free);
+    }
+
     function dragTo() {
         const d = drag;
         if (!d || !d.started || !d.last) return;
-        const { x, y, shift } = d.last;
+        const { x, y, shift, alt } = d.last;
+        setFree(d, !!alt && d.canFree);
+        if (!d.free) {
+            d.spot = findSpot(x, y, d.el);
+            showSpot(d.spot);
+            ui.ghost.style.transform = `translate(${Math.round(x + 14)}px, ${Math.round(y + 18)}px)`;
+            return;
+        }
+        // placing freely: put the item under the mouse. Measuring each time keeps it there even if the page scrolls.
         const dx = x - d.p0x;
         const dy = y - d.p0y;
         const lockY = shift && Math.abs(dx) >= Math.abs(dy); // Shift: straight across or straight up/down
@@ -1765,11 +1830,120 @@ input::placeholder{color:#94a3b8;opacity:1}
         d.el.style.setProperty(MOVE, moveValue(d.m, d.x, d.y), 'important');
     }
 
+    // ---- finding a place in the layout
+    const PARENT_OF = { LI: 'ul,ol,menu', TR: 'table,thead,tbody,tfoot', TD: 'tr', TH: 'tr', DT: 'dl', DD: 'dl' };
+    const NO_INSIDE = /^(IMG|PICTURE|VIDEO|AUDIO|IFRAME|CANVAS|INPUT|TEXTAREA|SELECT|BUTTON|HR|BR|EMBED|OBJECT|SOURCE|UL|OL|MENU|DL|TABLE|THEAD|TBODY|TFOOT|TR|COLGROUP|P|H[1-6]|A|LABEL|PRE)$/;
+
+    // Can this area take the dragged item inside it? (A list takes list items, text doesn't take boxes, …)
+    function canHold(box, el) {
+        if (!box || box.nodeType !== 1 || box === el || el.contains(box) || isOurs(box) || box === document.documentElement) return false;
+        if (box instanceof SVGElement) return false;
+        const need = PARENT_OF[el.tagName];
+        if (need) return box.matches(need);
+        if (NO_INSIDE.test(box.tagName) || isTextual(box)) return false;
+        return !/^(inline|contents|none)$/.test(getComputedStyle(box).display);
+    }
+
+    // Looks like the dragged item (another card, list item, section…): drop next to it rather than inside it.
+    const similar = (a, b) => a !== b && a.tagName === b.tagName && (!/^(DIV|SPAN|A)$/.test(a.tagName) || String(a.className) === String(b.className));
+
+    // The items laid out inside an area, in order (not hidden ones, not ones floating on top).
+    const flowKids = (box, skip) => [...box.children].filter((k) => k !== skip && !isOurs(k) && k.getClientRects().length > 0
+        && !/^(absolute|fixed)$/.test(getComputedStyle(k).position));
+
+    function findSpot(x, y, el) {
+        let t = document.elementsFromPoint(x, y).find((n) => !isOurs(n) && n !== el && !el.contains(n) && n !== document.documentElement);
+        if (!t) return null;
+        while (t.ownerSVGElement) t = t.ownerSVGElement;
+        for (let s = t; s && s !== document.body; s = s.parentElement) {
+            if (similar(s, el) && canHold(s.parentElement, el)) return spotIn(s.parentElement, el, x, y);
+        }
+        let box = t;
+        while (box && !canHold(box, el)) box = box.parentElement;
+        if (!box) return null;
+        // right at the edge of an area: next to the area instead of inside it
+        const r = box.getBoundingClientRect();
+        const EDGE = 10;
+        if (box !== document.body && (y - r.top < EDGE || r.bottom - y < EDGE || x - r.left < EDGE || r.right - x < EDGE)
+            && canHold(box.parentElement, el)) box = box.parentElement;
+        return spotIn(box, el, x, y);
+    }
+
+    function spotIn(box, el, x, y) {
+        const kids = flowKids(box, el);
+        const rects = kids.map((k) => k.getBoundingClientRect());
+        const cs = getComputedStyle(box);
+        const row = /flex/.test(cs.display)
+            ? !cs.flexDirection.startsWith('column')
+            : rects.some((r, j) => j > 0 && r.left >= rects[j - 1].right - 1 && r.top < rects[j - 1].bottom - 1);
+        const i = row
+            ? rects.filter((r) => r.bottom <= y || (r.top <= y && r.left + r.width / 2 <= x)).length
+            : rects.filter((r) => r.top + r.height / 2 <= y).length;
+        return { parent: box, before: kids[i] || null, line: lineFor(box, rects, i, row) };
+    }
+
+    // The blue line: between two items, before the first, after the last, or across an empty area.
+    function lineFor(box, rects, i, row) {
+        if (!rects.length) {
+            const b = box.getBoundingClientRect();
+            return { x: b.left + 8, y: b.top + b.height / 2 - 1.5, w: Math.max(24, b.width - 16), h: 3 };
+        }
+        const prev = rects[i - 1];
+        const next = rects[i];
+        const ref = next || prev;
+        if (row) {
+            const x = prev && next && Math.abs(prev.top - next.top) < 2 ? (prev.right + next.left) / 2 : next ? next.left - 4 : prev.right + 4;
+            return { x: x - 1.5, y: ref.top, w: 3, h: ref.height };
+        }
+        const y = prev && next ? (prev.bottom + next.top) / 2 : next ? next.top - 4 : prev.bottom + 4;
+        return { x: ref.left, y: y - 1.5, w: ref.width, h: 3 };
+    }
+
+    function showSpot(spot) {
+        const l = ui.line;
+        l.classList.toggle('hidden', !spot);
+        if (!spot) return;
+        const g = spot.line;
+        l.style.transform = `translate(${Math.round(g.x)}px, ${Math.round(g.y)}px)`;
+        l.style.width = Math.round(g.w) + 'px';
+        l.style.height = Math.round(g.h) + 'px';
+    }
+
+    // Puts the item into its new place in the layout. Everything around it makes room.
+    function placeInLayout(el, spot) {
+        const from = el.parentElement;
+        const to = spot.parent;
+        if (!from || !to.isConnected || el.contains(to) || (spot.before && spot.before.parentElement !== to)) return false;
+        if (from === to) { // dropped back where it was?
+            const all = flowKids(to, null);
+            const cur = all.indexOf(el);
+            const at = spot.before ? all.indexOf(spot.before) : all.length;
+            if (cur >= 0 && (at === cur || at === cur + 1)) return false;
+        }
+        // the areas whose content changes (just one if one is inside the other)
+        const boxes = from === to || from.contains(to) ? [from] : to.contains(from) ? [to] : [from, to];
+        // the item's own changes travel with it, as part of the new layout
+        const absorb = state.filter((c) => relevant(c) && find(c.sel).some((n) => n === el || el.contains(n)));
+        const name = nameOf(el);
+        structural(boxes, () => {
+            // it sits exactly in its new place: no leftover shift from placing it freely
+            const o = ORIG.get(el);
+            for (const c of absorb) {
+                if (c.type === 'css' && find(c.sel).includes(el) && o && o.css[c.name]
+                    && (c.name === MOVE || (c.name === 'display' && c.aux))) putStyle(el, c.name, o.css[c.name]);
+            }
+            to.insertBefore(el, spot.before);
+            return el;
+        }, 'Moved', name, absorb);
+        say(name + ' moved', true);
+        return true;
+    }
+
     // Near the top or bottom edge, the page scrolls so the item can go anywhere on it.
     function autoScroll() {
         const d = drag;
         if (!d || !d.started) return;
-        if (d.last && !d.fixed) {
+        if (d.last && (!d.fixed || !d.free)) {
             const EDGE = 48;
             const y = d.last.y;
             const v = y < EDGE ? y - EDGE : y > innerHeight - EDGE ? y - (innerHeight - EDGE) : 0;
@@ -1787,18 +1961,22 @@ input::placeholder{color:#94a3b8;opacity:1}
         drag = null;
         if (!d || !d.started) return;
         cancelAnimationFrame(d.raf);
-        if (ui) { ui.cover.classList.add('hidden'); ui.toolbar.classList.remove('away'); }
+        if (ui) {
+            for (const n of [ui.cover, ui.line, ui.ghost]) n.classList.add('hidden');
+            ui.toolbar.classList.remove('away');
+        }
         swallowClick = true;
         const el = d.el;
-        const same = Math.round(d.x) === Math.round(d.x0) && Math.round(d.y) === Math.round(d.y0);
-        if (cancel || same) {
+        const freeDone = !cancel && d.free && !(Math.round(d.x) === Math.round(d.x0) && Math.round(d.y) === Math.round(d.y0));
+        if (!freeDone) {
             putStyle(el, MOVE, d.before.move);
             putStyle(el, 'display', d.before.display);
         }
+        putStyle(el, 'opacity', d.before.opacity);
         el.getBoundingClientRect(); // the browser takes in the new place before its animations come back
         putStyle(el, 'transition', d.before.transition);
-        if (cancel || same) { renderToolbar(); return; }
-        commit([moveChange(el, d.sel, moveValue(d.m, d.x, d.y)), ...d.extra], null);
+        if (freeDone) commit([moveChange(el, d.sel, moveValue(d.m, d.x, d.y)), ...d.extra], null);
+        else if (cancel || d.free || !d.spot || !placeInLayout(el, d.spot)) renderToolbar();
     }
 
     // Arrow keys: move the selected item a little (Shift: more). Presses in a row are one undo step.
@@ -1818,7 +1996,7 @@ input::placeholder{color:#94a3b8;opacity:1}
     function onDragDown(e) {
         if (drag) endDrag(false); // a drag whose release never arrived
         swallowClick = false;
-        if (e.button !== 0 || e.pointerType === 'touch' || !active() || isOurs(e.target)) return;
+        if (!dragMode || e.button !== 0 || e.pointerType === 'touch' || !active() || isOurs(e.target)) return;
         if (editing && editing.contains(e.target)) return; // selecting words while typing
         let el = selected && selected !== document.body && selected.contains(e.target) ? selected : e.target;
         while (el.ownerSVGElement) el = el.ownerSVGElement; // a whole icon, not one line of it
@@ -1836,8 +2014,16 @@ input::placeholder{color:#94a3b8;opacity:1}
             if (!startDrag()) { drag = null; swallowClick = true; return; }
         }
         e.preventDefault();
-        d.last = { x: e.clientX, y: e.clientY, shift: e.shiftKey };
+        d.last = { x: e.clientX, y: e.clientY, shift: e.shiftKey, alt: e.altKey };
         dragTo();
+    }
+
+    // letting go of Alt or Shift while dragging (and no browser menu from the Alt key)
+    function onDragKeyUp(e) {
+        if (!drag || !drag.started) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (drag.last) { drag.last.shift = e.shiftKey; drag.last.alt = e.altKey; dragTo(); }
     }
 
     function onDragUp(e) {
@@ -1916,7 +2102,7 @@ input::placeholder{color:#94a3b8;opacity:1}
             h('div', {}, editMode ? 'Your changes are only visible in this browser.' : 'Turn editing on to start changing the page.'),
             h('div', { class: 'tips' },
                 tip(1, 'Change text', 'Click any text on the page and start typing.'),
-                tip(2, 'Style, move or delete', 'Use the bar above the selected item, or drag anything to place it anywhere.'),
+                tip(2, 'Style, move or delete', 'Use the bar above the selected item. Click Drag in it to move things around.'),
                 tip(3, 'Fine-tune the design', 'Colors, spacing, borders and more appear here.'),
                 tip(4, 'Download images', 'The Images tab lists every picture on the page.'),
                 tip(5, 'Keep your work', 'Save keeps it in this browser. Download script lets you reuse it.')));
@@ -2113,7 +2299,7 @@ input::placeholder{color:#94a3b8;opacity:1}
             out.push(section('Position',
                 h('div', { class: 'two' }, posField('Left / right', mv.x.px, 'x'), posField('Up / down', mv.y.px, 'y')),
                 h('div', { class: 'row' },
-                    h('div', { class: 'hint grow' }, 'Or drag it on the page to place it anywhere.'),
+                    h('div', { class: 'hint grow' }, 'Or click Drag in the bar, then hold Alt while dragging it to place it freely.'),
                     putBack)));
             markMoved();
 
@@ -2308,7 +2494,7 @@ input::placeholder{color:#94a3b8;opacity:1}
         e.stopPropagation();
         if (editing && editing.contains(el)) return;
         select(el);
-        if (selected && isTextual(selected)) startEditing(selected, e.clientX, e.clientY);
+        if (selected && isTextual(selected) && !dragMode) startEditing(selected, e.clientX, e.clientY); // Drag on: click only selects
     }
 
     function onFocusOut(e) {
@@ -2318,17 +2504,18 @@ input::placeholder{color:#94a3b8;opacity:1}
 
     function onKey(e) {
         if (!ui) return;
-        if (drag && drag.started) { // while dragging: Esc puts it back, Shift keeps it straight
+        if (drag && drag.started) { // while dragging: Esc puts it back, Alt places it freely, Shift keeps it straight
             e.preventDefault();
             e.stopPropagation();
             if (e.key === 'Escape') endDrag(true);
-            else if (e.key === 'Shift' && drag.last) { drag.last.shift = true; dragTo(); }
+            else if ((e.key === 'Shift' || e.key === 'Alt') && drag.last) { drag.last.shift = e.shiftKey; drag.last.alt = e.altKey; dragTo(); }
             return;
         }
         if (e.key === 'Escape') {
             if (pop) { e.preventDefault(); closePopover(); return; }
             if (!active()) return;
             if (editing) { e.preventDefault(); editing.blur(); stopEditing(); renderToolbar(); return; }
+            if (dragMode) { e.preventDefault(); setDragMode(false); return; }
             if (selected) { e.preventDefault(); deselect(); }
             return;
         }
@@ -2355,6 +2542,7 @@ input::placeholder{color:#94a3b8;opacity:1}
         [window, 'pointercancel', onDragUp],
         [window, 'scroll', onDragScroll],
         [window, 'dragstart', onNativeDrag],
+        [window, 'keyup', onDragKeyUp],
         [window, 'mouseover', onOver],
         [window, 'pointerdown', onPress],
         [window, 'mousedown', onPress],
@@ -2380,7 +2568,10 @@ input::placeholder{color:#94a3b8;opacity:1}
     function tick() {
         if (!ui) return;
         const on = active();
-        const hv = on && !(drag && drag.started) && hovered && hovered !== selected && hovered.isConnected ? hovered : null;
+        const dragging = !!(drag && drag.started);
+        const dropBox = dragging && !drag.free && drag.spot ? drag.spot.parent : null; // the area a dragged item goes into
+        const hv = dropBox || (on && !dragging && hovered && hovered !== selected && hovered.isConnected ? hovered : null);
+        ui.hover.classList.toggle('drop', !!dropBox);
         if (place(ui.hover, hv)) {
             const n = nameOf(hv);
             if (ui.hoverTag.textContent !== n) ui.hoverTag.textContent = n;
@@ -2399,6 +2590,7 @@ input::placeholder{color:#94a3b8;opacity:1}
         editMode = !!on;
         if (!editMode) {
             endDrag(true);
+            setDragMode(false);
             if (editing) { editing.blur(); stopEditing(); }
             closePopover();
             selected = null;
@@ -2428,6 +2620,7 @@ input::placeholder{color:#94a3b8;opacity:1}
     function closePanel() {
         if (!ui) return;
         endDrag(true);
+        setDragMode(false);
         if (editing) { editing.blur(); stopEditing(); }
         closePopover();
         for (const [target, type, fn] of LISTENERS) target.removeEventListener(type, fn, true);
@@ -2445,6 +2638,7 @@ input::placeholder{color:#94a3b8;opacity:1}
         collapsed = yes;
         if (yes) {
             endDrag(true);
+            setDragMode(false);
             if (editing) { editing.blur(); stopEditing(); }
             closePopover();
             hovered = null;

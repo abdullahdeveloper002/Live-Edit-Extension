@@ -29,7 +29,9 @@ Edit any website in your browser. Only you see the changes.
 2. Click the **LiveEdit** button (or press **Alt+Shift+E**).
 3. Click anything on the page to edit it. Click text to type.
 4. Use the bar above the item to change its style, move, copy or delete it.
-   To move something anywhere, press on it and drag it. Arrow keys move it a little.
+   To move things, click **Drag** in the bar (the mouse shows a hand), then drag any item: a blue line
+   shows where it will go in the page. Hold **Alt** while dragging to place it freely anywhere.
+   Click **Drag** again or press **Esc** to stop. Arrow keys move the selected item a little.
 5. Use the side panel:
    - **Design:** colors, fonts, spacing, borders.
    - **Changes:** list of your changes.

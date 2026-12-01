@@ -1,5 +1,5 @@
 /*!
- * LiveEdit 4.0 — click anything on a website and edit it right there. Only you see the changes.
+ * LiveEdit 4.1 — click anything on a website and edit it right there. Only you see the changes.
  *
  * HOW TO START
  *   1. Open the website you want to edit.
@@ -437,19 +437,260 @@ ${font}
         return { file, code };
     }
 
-    function downloadScript() {
-        if (!state.length) return say('Make a change first, then download it.');
-        const { file, code } = buildScript();
-        const blob = new Blob([code], { type: 'text/javascript' });
+    // keepMs: how long the file stays available (longer for images, which may wait for "allow multiple downloads")
+    function saveBlob(blob, name, keepMs = 2000) {
         const a = document.createElement('a');
         a.href = URL.createObjectURL(blob);
-        a.download = file;
+        a.download = name;
         a.setAttribute('data-liveedit-ui', ''); // so edit mode doesn't block this click
         document.body.append(a);
         a.click();
         a.remove();
-        setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+        setTimeout(() => URL.revokeObjectURL(a.href), keepMs);
+    }
+
+    function downloadScript() {
+        if (!state.length) return say('Make a change first, then download it.');
+        const { file, code } = buildScript();
+        saveBlob(new Blob([code], { type: 'text/javascript' }), file);
         say('Script downloaded');
+    }
+
+    // ================================================================ images: find + download
+    const MIME_EXT = {
+        'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/pjpeg': 'jpg', 'image/png': 'png', 'image/apng': 'png', 'image/gif': 'gif',
+        'image/webp': 'webp', 'image/avif': 'avif', 'image/svg+xml': 'svg', 'image/bmp': 'bmp', 'image/x-icon': 'ico',
+        'image/vnd.microsoft.icon': 'ico', 'image/tiff': 'tif',
+    };
+    const IMG_EXT = /\.(jpe?g|png|apng|gif|webp|avif|svg|bmp|ico|tiff?)$/i;
+    const absUrl = (u) => { if (!u) return ''; try { return new URL(u, document.baseURI).href; } catch { return ''; } };
+    const cssUrls = (v) => [...String(v || '').matchAll(/url\(\s*(['"]?)(.*?)\1\s*\)/g)].map((m) => absUrl(m[2])).filter(Boolean);
+
+    // srcset="a.jpg 400w, b.jpg 2x" -> [{ url, size }], size = width in pixels (a density is multiplied by the shown width)
+    function srcsetList(s, shownWidth) {
+        const str = String(s || '');
+        const out = [];
+        let i = 0;
+        while (i < str.length) {
+            while (i < str.length && /[\s,]/.test(str[i])) i++;
+            let j = i;
+            while (j < str.length && !/\s/.test(str[j])) j++;
+            let url = str.slice(i, j);
+            let desc = '';
+            if (/,$/.test(url)) url = url.replace(/,+$/, '');
+            else {
+                const k = str.indexOf(',', j);
+                desc = str.slice(j, k < 0 ? str.length : k).trim();
+                j = k < 0 ? str.length : k + 1;
+            }
+            i = j;
+            if (!url) continue;
+            const m = /^(\d+(?:\.\d+)?)([wx])$/i.exec(desc);
+            out.push({ url, size: !m ? shownWidth : m[2].toLowerCase() === 'w' ? +m[1] : +m[1] * shownWidth });
+        }
+        return out;
+    }
+
+    // The sharpest copy of a picture the website offers: srcset often lists bigger versions than the one on screen.
+    function bestImage(img) {
+        const shown = img.currentSrc || (img.getAttribute('src') ? img.src : '');
+        let url = shown;
+        let w = img.naturalWidth || 0;
+        let ht = img.naturalHeight || 0;
+        const lazy = img.getAttribute('data-src') || img.getAttribute('data-lazy-src') || img.getAttribute('data-original');
+        if (lazy && (!shown || /^data:/i.test(shown))) { url = lazy; w = ht = 0; } // a "lazy" image that hasn't loaded yet
+        const base = img.width || w || 1;
+        let top = null;
+        for (const c of [...srcsetList(img.getAttribute('srcset'), base), ...srcsetList(img.getAttribute('data-srcset'), base)]) {
+            if (!top || c.size > top.size) top = c;
+        }
+        if (top && top.size > w) {
+            const ratio = w && ht ? ht / w : 0;
+            url = top.url;
+            w = Math.round(top.size);
+            ht = ratio ? Math.round(w * ratio) : 0;
+        }
+        return { url: absUrl(url), w, h: ht };
+    }
+
+    // Every picture on the page: images, background images and video covers (also inside web components).
+    async function scanImages() {
+        const found = new Map();
+        const add = (url, el, kind, w = 0, ht = 0, thumb = '') => {
+            if (!/^(https?|data|blob):/i.test(url) || found.has(url)) return;
+            found.set(url, { url, el, kind, w, h: ht, thumb: thumb || url });
+        };
+        const visit = (root) => {
+            for (const el of root.querySelectorAll('*')) {
+                if (isOurs(el)) continue;
+                if (el.tagName === 'IMG') {
+                    const b = bestImage(el);
+                    add(b.url, el, 'Image', b.w, b.h, el.naturalWidth > 2 ? el.currentSrc : ''); // not a 1-pixel placeholder
+                } else if (el.tagName === 'VIDEO' && el.getAttribute('poster')) add(absUrl(el.poster), el, 'Video cover');
+                const bg = getComputedStyle(el).backgroundImage;
+                if (bg && bg !== 'none') for (const u of cssUrls(bg)) add(u, el, 'Background');
+                if (el.shadowRoot) visit(el.shadowRoot);
+            }
+        };
+        visit(document);
+        const list = [...found.values()];
+        // Ask the browser for sizes we don't know yet (these images are usually loaded already, so it's quick).
+        await Promise.all(list.filter((it) => !it.w || !it.h).map((it) => new Promise((done) => {
+            const im = new Image();
+            im.onload = () => { it.w = im.naturalWidth; it.h = im.naturalHeight; done(); };
+            im.onerror = () => { it.broken = true; done(); };
+            im.src = it.url;
+            setTimeout(done, 1500);
+        })));
+        for (const it of list) it.small = it.w > 0 && it.h > 0 && it.w < 64 && it.h < 64; // icons
+        // leave out broken images, and spacers / tracking pixels
+        return list.filter((it) => !it.broken && !(it.w > 0 && it.h > 0 && (it.w <= 2 || it.h <= 2)));
+    }
+
+    function imageName(url) {
+        if (/^data:/i.test(url)) return 'Embedded image';
+        if (/^blob:/i.test(url)) return 'Image';
+        try {
+            const u = new URL(url);
+            const last = u.pathname.split('/').filter(Boolean).pop() || '';
+            try { return decodeURIComponent(last) || u.hostname; } catch { return last || u.hostname; }
+        } catch { return 'Image'; }
+    }
+
+    function imageInfo(it) {
+        const type = (/^data:image\/([\w.+-]+)/i.exec(it.url) || IMG_EXT.exec(imageName(it.url)) || [])[1];
+        return [
+            it.w && it.h ? `${it.w} × ${it.h}` : '',
+            type ? type.replace(/\+xml$/i, '').replace(/^jpeg$/i, 'jpg').toUpperCase() : '',
+            it.kind !== 'Image' ? it.kind : '',
+        ].filter(Boolean).join(' · ');
+    }
+
+    // A file name with the right ending (.jpg, .png…) for what the file really is.
+    function fileName(url, mime) {
+        let base = /^https?:/i.test(url) ? imageName(url) : '';
+        base = base.replace(/[\u0000-\u001f<>:"/\\|?*]+/g, '_').replace(/^[\s.]+|[\s.]+$/g, '').slice(-120) || 'image';
+        const want = MIME_EXT[String(mime || '').split(';')[0].trim().toLowerCase()];
+        const have = (IMG_EXT.exec(base) || [])[1];
+        const same = !!have && have.toLowerCase().replace('jpeg', 'jpg').replace('tiff', 'tif') === want;
+        if (want && !same) base = (have ? base.slice(0, -have.length - 1) : base) + '.' + want;
+        return base;
+    }
+
+    function dataBlob(url) {
+        const m = /^data:([^,;]*)([^,]*),(.*)$/is.exec(url);
+        if (!m) return null;
+        if (!/;base64/i.test(m[2])) {
+            let text = m[3];
+            try { text = decodeURIComponent(text); } catch { /* use it as it is */ }
+            return new Blob([text], { type: m[1] || 'text/plain' });
+        }
+        const bin = atob(m[3].replace(/\s+/g, ''));
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return new Blob([bytes], { type: m[1] });
+    }
+
+    // Download from the page itself. Works for this website's own images and for sites that allow it.
+    async function saveHere(it) {
+        try {
+            let blob = null;
+            if (/^data:/i.test(it.url)) blob = dataBlob(it.url);
+            else {
+                const res = await fetch(it.url);
+                if (res.ok) blob = await res.blob();
+            }
+            if (blob && blob.size && !/^(text\/|application\/json)/i.test(blob.type)) { // not an error page
+                saveBlob(blob, fileName(it.url, blob.type), 120000);
+                return true;
+            }
+        } catch { /* the website blocks it: copy the picture shown on screen instead */ }
+        const img = it.el;
+        if (img && img.tagName === 'IMG' && img.complete && img.naturalWidth && img.currentSrc === it.url) {
+            try {
+                const c = document.createElement('canvas');
+                c.width = img.naturalWidth;
+                c.height = img.naturalHeight;
+                c.getContext('2d').drawImage(img, 0, 0);
+                const blob = await new Promise((resolve) => c.toBlob(resolve, 'image/png'));
+                if (blob) { saveBlob(blob, fileName(it.url, 'image/png'), 120000); return true; }
+            } catch { /* not allowed for pictures from other websites */ }
+        }
+        return false;
+    }
+
+    // In the browser extension, bridge.js passes downloads on to the extension, which can save images from any
+    // website into one folder. Pasted into the console, LiveEdit downloads what the website allows.
+    let bridge = false;
+    const waiting = new Map(); // request id -> callback
+    window.addEventListener('message', (e) => {
+        const d = e.source === window && e.data;
+        if (!d || typeof d !== 'object' || typeof d.__liveedit !== 'string') return;
+        if (d.__liveedit === 'bridge') bridge = true;
+        else if ((d.__liveedit === 'download-ack' || d.__liveedit === 'download-done') && waiting.has(d.id)) waiting.get(d.id)(d);
+    });
+    window.postMessage({ __liveedit: 'hello' }, '*');
+
+    // Resolves with { ok, failed, folder }, or null when the extension doesn't answer.
+    function viaExtension(urls) {
+        return new Promise((resolve) => {
+            const id = 'le' + Date.now().toString(36) + Math.random().toString(36).slice(2);
+            let timer = null;
+            const finish = (r) => { clearTimeout(timer); waiting.delete(id); resolve(r); };
+            timer = setTimeout(() => finish(null), 1500); // no answer: the extension was reloaded or removed
+            waiting.set(id, (d) => {
+                if (d.__liveedit !== 'download-ack') return finish(d);
+                clearTimeout(timer); // it's working on it
+                timer = setTimeout(() => finish({ ok: 0, failed: urls.length }), 120000);
+            });
+            window.postMessage({ __liveedit: 'download', id, urls }, '*');
+        });
+    }
+
+    async function pool(list, size, fn) {
+        let next = 0;
+        const worker = async () => { while (next < list.length) await fn(list[next++]); };
+        await Promise.all(Array.from({ length: Math.min(size, list.length) }, worker));
+    }
+
+    // items: [{ url, el }]
+    async function downloadImages(items) {
+        const seen = new Set();
+        items = (items || []).filter((it) => it && it.url && !seen.has(it.url) && seen.add(it.url));
+        if (!items.length) return say('No image to download here');
+        const total = items.length;
+        let ok = 0;
+        let failed = 0;
+        let folder = '';
+        let rest = items;
+        const web = items.filter((it) => /^https?:/i.test(it.url));
+        if (bridge && web.length) {
+            say(total === 1 ? 'Downloading image…' : `Downloading ${total} images…`);
+            const r = await viaExtension(web.map((it) => it.url));
+            if (r && !r.error) {
+                ok += r.ok || 0;
+                failed += r.failed || 0;
+                folder = r.folder || '';
+                rest = items.filter((it) => !web.includes(it));
+            } else bridge = false; // the extension is gone: download from the page instead
+        }
+        if (rest.length) {
+            if (rest.length > 1) say(`Downloading ${rest.length} images… If the browser asks, allow multiple downloads.`);
+            const blocked = [];
+            await pool(rest, 4, async (it) => { if (await saveHere(it)) ok++; else blocked.push(it); });
+            if (blocked.length === 1 && total === 1) {
+                const w = window.open(blocked[0].url, '_blank');
+                if (w) {
+                    try { w.opener = null; } catch { /* fine */ }
+                    return say('This website blocks the download. It opened in a new tab: right-click it › Save image as');
+                }
+            }
+            failed += blocked.length;
+        }
+        const where = folder ? ' to Downloads › ' + folder.split('/').join(' › ') : '';
+        if (!failed) say(total === 1 ? 'Image saved' + where : `${ok} images saved` + where);
+        else if (!ok) say(total === 1 ? 'This website blocks downloading this image' : 'This website blocks downloading these images');
+        else say(`${ok} saved, ${failed} could not be downloaded`);
     }
 
     // ================================================================ change builders
@@ -547,7 +788,7 @@ ${font}
     function say(text, withUndo) {
         if (!ui) return log(text);
         ui.toast.replaceChildren(h('span', {}, text),
-            withUndo ? h('button', { onclick: () => { hideToast(); undo(); } }, 'Undo') : null);
+            ...(withUndo ? [h('button', { onclick: () => { hideToast(); undo(); } }, 'Undo')] : []));
         const vw = document.documentElement.clientWidth;
         const w = collapsed ? 0 : panelWidth();
         ui.toast.style.left = (prefs.side === 'left' ? w + (vw - w) / 2 : (vw - w) / 2) + 'px';
@@ -732,6 +973,9 @@ input::placeholder{color:#94a3b8;opacity:1}
 .item .d{font-size:12px;color:#64748b;display:flex;align-items:center;gap:6px;min-width:0}
 .item .d span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .note{padding:12px 16px;font-size:12px;color:#94a3b8}
+.ihead{font-size:14px;font-weight:600}
+.pic{flex:0 0 44px;width:44px;height:44px;border-radius:8px;border:1px solid #e2e8f0;object-fit:cover;background:#f8fafc}
+.item .l.file{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 `;
 
     function addStyles(root) {
@@ -1069,7 +1313,7 @@ input::placeholder{color:#94a3b8;opacity:1}
     const resetProps = (names) =>
         removeWhere((c) => relevant(c) && c.type === 'css' && c.sel === selSel && names.includes(c.name), 'Back to original', true);
 
-    function select(el) {
+    function select(el, keepTab) {
         if (!el || el === document.documentElement || isOurs(el)) return;
         if (el.tagName === 'PICTURE' || el.tagName === 'SOURCE') { // clicked around an image: pick the image itself
             const img = (el.tagName === 'SOURCE' ? el.parentElement : el).querySelector('img');
@@ -1080,7 +1324,7 @@ input::placeholder{color:#94a3b8;opacity:1}
         selected = el;
         selSel = selectorFor(el);
         session++;
-        activeTab = 'design';
+        if (!keepTab) activeTab = 'design';
         if (!ui) return;
         renderTabs();
         renderBody();
@@ -1140,7 +1384,7 @@ input::placeholder{color:#94a3b8;opacity:1}
         }
         if (el.tagName === 'IMG') {
             const imgBtn = btn('Replace image', () => imagePopover(imgBtn, el, false), '', 'Replace this image');
-            items.push(sep(), imgBtn);
+            items.push(sep(), imgBtn, btn('Download', () => downloadImages([{ url: bestImage(el).url, el }]), '', 'Download this image'));
         }
         const a = el.closest('a');
         if (a) {
@@ -1154,6 +1398,8 @@ input::placeholder{color:#94a3b8;opacity:1}
                 openColorPicker(bgBtn, bg, true, (v) => css('background-color', v || 'transparent', 'tb-bg:' + session, false));
             }, '', 'Background color');
             items.push(sep(), bgBtn);
+            const bgUrls = cssUrls(cs.backgroundImage);
+            if (bgUrls.length) items.push(btn('Download image', () => downloadImages(bgUrls.map((url) => ({ url, el }))), '', 'Download the background image'));
         }
         if (!isBody) {
             items.push(sep(),
@@ -1309,10 +1555,13 @@ input::placeholder{color:#94a3b8;opacity:1}
     }
 
     function renderTabs() {
-        const n = new Set(state.filter((c) => relevant(c) && !c.aux).map((c) => c.t)).size;
-        ui.tabs.replaceChildren(...[['design', 'Design'], ['changes', 'Changes']].map(([v, label]) =>
-            h('button', { class: activeTab === v ? 'on' : '', onclick: () => { activeTab = v; renderTabs(); renderBody(); } },
-                label, v === 'changes' ? h('span', { class: 'count' }, String(n)) : null)));
+        const counts = {
+            changes: new Set(state.filter((c) => relevant(c) && !c.aux).map((c) => c.t)).size,
+            images: imgList ? shownImages().length : null,
+        };
+        ui.tabs.replaceChildren(...[['design', 'Design'], ['changes', 'Changes'], ['images', 'Images']].map(([v, label]) =>
+            h('button', { class: activeTab === v ? 'on' : '', onclick: () => { activeTab = v; if (v === 'images') findImages(); renderTabs(); renderBody(); } },
+                label, counts[v] != null ? h('span', { class: 'count' }, String(counts[v])) : null)));
     }
 
     function renderFoot() {
@@ -1335,7 +1584,7 @@ input::placeholder{color:#94a3b8;opacity:1}
         if (!ui) return;
         if (pop && ui.body.contains(pop.anchor)) return; // don't rebuild under an open popover
         const top = ui.body.scrollTop;
-        const kids = activeTab === 'changes' ? changesTab() : designTab();
+        const kids = activeTab === 'changes' ? changesTab() : activeTab === 'images' ? imagesTab() : designTab();
         ui.body.replaceChildren(...kids);
         ui.body.scrollTop = top;
     }
@@ -1349,7 +1598,8 @@ input::placeholder{color:#94a3b8;opacity:1}
                 tip(1, 'Change text', 'Click any text on the page and start typing.'),
                 tip(2, 'Style, move or delete', 'Use the bar that appears above the selected item.'),
                 tip(3, 'Fine-tune the design', 'Colors, spacing, borders and more appear here.'),
-                tip(4, 'Keep your work', 'Save keeps it in this browser. Download script lets you reuse it.')));
+                tip(4, 'Download images', 'The Images tab lists every picture on the page.'),
+                tip(5, 'Keep your work', 'Save keeps it in this browser. Download script lets you reuse it.')));
     }
 
     function section(title, ...kids) {
@@ -1489,7 +1739,8 @@ input::placeholder{color:#94a3b8;opacity:1}
             out.push(section('Image',
                 field('Fit', 'object-fit', (apply) => dropdown(
                     [{ value: 'cover', label: 'Fill the space' }, { value: 'contain', label: 'Show whole image' }, { value: 'fill', label: 'Stretch' }],
-                    ['cover', 'contain', 'fill'].includes(fit) ? fit : 'fill', (v) => apply(v, [], null)))));
+                    ['cover', 'contain', 'fill'].includes(fit) ? fit : 'fill', (v) => apply(v, [], null))),
+                h('button', { class: 'btn block', onclick: () => downloadImages([{ url: bestImage(el).url, el }]) }, 'Download image')));
         }
 
         if (!isImg) {
@@ -1593,6 +1844,61 @@ input::placeholder{color:#94a3b8;opacity:1}
         if (!rows.length) rows.push(h('div', { class: 'empty' }, h('h3', {}, 'No changes yet'), h('div', {}, 'Everything you change on this page appears here.')));
         if (other) rows.push(h('div', { class: 'note' }, `${other} more change${other === 1 ? '' : 's'} on other pages of this site.`));
         return rows;
+    }
+
+    // ---------------------------------------------------------------- images tab
+    let imgList = null;     // pictures found on the page the last time we looked
+    let imgLooking = false;
+    let showSmall = false;  // icons are hidden unless switched on
+    const shownImages = () => (imgList || []).filter((it) => showSmall || !it.small);
+
+    function findImages() {
+        if (imgLooking) return;
+        imgLooking = true;
+        scanImages().then((list) => { imgList = list; }, () => { imgList = imgList || []; }).then(() => {
+            imgLooking = false;
+            if (!ui) return;
+            renderTabs();
+            if (activeTab === 'images') renderBody();
+        });
+    }
+
+    function showOnPage(el) {
+        if (!el || !el.isConnected) return say('That image is gone from the page. Click Refresh.');
+        el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        if (el.getRootNode() !== document) return; // inside a web component: it can be shown, not selected
+        setEditMode(true);
+        select(el, true);
+    }
+
+    function imagesTab() {
+        if (!imgList) return [h('div', { class: 'empty' }, h('h3', {}, 'Looking for images…'), h('div', {}, 'This takes a moment on big pages.'))];
+        const list = shownImages();
+        const n = list.length;
+        const small = imgList.filter((it) => it.small).length;
+        const top = h('div', { class: 'sec' },
+            h('div', { class: 'row' },
+                h('div', { class: 'grow ihead' }, n === 1 ? '1 image on this page' : `${n} images on this page`),
+                h('button', {
+                    class: 'btn sm', disabled: imgLooking, title: 'Look again (scrolling the page can load more images)',
+                    onclick: () => { findImages(); renderBody(); },
+                }, imgLooking ? 'Looking…' : 'Refresh')),
+            h('button', { class: 'btn primary block', disabled: !n, onclick: () => downloadImages(list) }, n === 1 ? 'Download image' : `Download all ${n}`),
+            small ? h('label', { class: 'swrow' },
+                switchCtl(showSmall, (v) => { showSmall = v; renderTabs(); renderBody(); }),
+                `Include ${small} small image${small === 1 ? '' : 's'} (icons)`) : null);
+        const rows = list.map((it) => h('div', { class: 'item', title: 'Click to find it on the page', onclick: () => showOnPage(it.el) },
+            h('img', { class: 'pic', src: it.thumb, alt: '', loading: 'lazy', decoding: 'async' }),
+            h('div', { class: 't' }, h('div', { class: 'l file' }, imageName(it.url)), h('div', { class: 'd' }, h('span', {}, imageInfo(it)))),
+            h('button', { class: 'btn sm', title: 'Download this image', onclick: (e) => { e.stopPropagation(); downloadImages([it]); } }, 'Download')));
+        if (!n) {
+            rows.push(h('div', { class: 'empty' }, h('h3', {}, 'No images found'),
+                h('div', {}, small ? 'Only small images (like icons) are on this page. Switch them on above.' : 'Scroll down the page to load more, then click Refresh.')));
+        }
+        rows.push(h('div', { class: 'note' }, bridge
+            ? `Images are saved in Downloads › LiveEdit images › ${location.hostname || 'page'}.`
+            : 'Some websites block downloads from the console. The LiveEdit browser extension can download images from any website.'));
+        return [top, ...rows];
     }
 
     // ---------------------------------------------------------------- typing on the page
@@ -1784,6 +2090,7 @@ Console commands (optional):
   LiveEdit.undo()         LiveEdit.redo()
   LiveEdit.save()         keep changes in this browser
   LiveEdit.download()     download a script with your changes
+  LiveEdit.images()       download every image on this page
   LiveEdit.reset()        remove all changes on this site
   LiveEdit.text("h1", "Hello")      LiveEdit.css("h1", { color: "red" })      LiveEdit.hide(".banner")`, BADGE, '');
     }
@@ -1837,6 +2144,7 @@ Console commands (optional):
         reset: () => removeWhere(() => true, 'All changes removed', true),
         save,
         download: downloadScript,
+        images: () => scanImages().then((list) => downloadImages(list.filter((it) => !it.small))),
         allPages: (v = true) => { allPages = !!v; log(allPages ? 'new changes apply on ALL pages of this site' : 'new changes apply on THIS page only'); },
     };
 
@@ -1847,7 +2155,7 @@ Console commands (optional):
     }
     Object.defineProperty(LiveEdit, 'changes', { get: () => JSON.parse(JSON.stringify(state)), enumerable: true });
     Object.defineProperty(LiveEdit, 'script', { get: () => buildScript().code, enumerable: false });
-    LiveEdit.version = '4.0.0';
+    LiveEdit.version = '4.1.0';
     window.LiveEdit = LiveEdit;
     if (!('le' in window)) window.le = LiveEdit;
 

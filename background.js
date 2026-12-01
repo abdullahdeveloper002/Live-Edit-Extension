@@ -36,6 +36,45 @@ async function run(tab) {
 
 chrome.action.onClicked.addListener(run);
 
+// ---------------------------------------------------------------- saved changes come back after a refresh
+// Once you click LiveEdit in a tab, Chrome lets the extension keep working in that tab while it stays on the
+// same website. So when the page reloads (or you open another page of that site), LiveEdit is loaded again
+// quietly: your saved changes show and the panel stays closed. Click the button to edit again.
+
+const restoring = new Map(); // tab id -> the restore in progress (they run one after another)
+
+function restoreSaved(tabId) {
+    const target = { tabId };
+    const next = (restoring.get(tabId) || Promise.resolve()).then(async () => {
+        const [check] = await chrome.scripting.executeScript({
+            target,
+            world: 'MAIN',
+            func: () => {
+                if (window.LiveEdit) return false; // already running in this page
+                let has = false;
+                try {
+                    const saved = JSON.parse(localStorage.getItem('liveedit:changes'));
+                    if (Array.isArray(saved)) has = saved.some((c) => c && (c.page === '*' || c.page === location.pathname)); // older format
+                    else if (saved && saved.pages) has = [location.pathname, 'All pages'].some((p) => Array.isArray(saved.pages[p]) && saved.pages[p].length > 0);
+                } catch { /* nothing saved */ }
+                if (has) window.__liveEditQuiet = true; // show the changes without opening the panel
+                return has;
+            },
+        });
+        if (!check || !check.result) return;
+        await chrome.scripting.executeScript({ target, files: ['bridge.js'] });
+        await chrome.scripting.executeScript({ target, world: 'MAIN', files: ['live-edit.js'] });
+    }).catch(() => { /* the page went away, or the extension isn't allowed on it */ });
+    restoring.set(tabId, next);
+    next.then(() => { if (restoring.get(tabId) === next) restoring.delete(tabId); });
+}
+
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+    if (info.status !== 'loading' && info.status !== 'complete') return;
+    // Chrome only shows the extension the address of tabs where LiveEdit was clicked (on this website).
+    if (tab && /^(https?|file):/i.test(tab.url || '')) restoreSaved(tabId);
+});
+
 // ---------------------------------------------------------------- downloading images
 // The extension can save images from any website (a web page itself often isn't allowed to).
 // Files go to Downloads/LiveEdit images/<website>/, named by the browser so they get the right ending (.jpg, .png…).

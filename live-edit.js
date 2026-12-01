@@ -1,5 +1,5 @@
 /*!
- * LiveEdit 4.1 — click anything on a website and edit it right there. Only you see the changes.
+ * LiveEdit 4.2 — click anything on a website and edit it right there. Only you see the changes.
  *
  * HOW TO START
  *   1. Open the website you want to edit.
@@ -9,14 +9,19 @@
  */
 (() => {
     'use strict';
+    // The browser extension loads LiveEdit "quietly" after a refresh: saved changes show, the panel stays closed.
+    const QUIET = window.__liveEditQuiet === true;
+    try { delete window.__liveEditQuiet; } catch { /* fine */ }
     if (window.LiveEdit && typeof window.LiveEdit.panel === 'function') {
-        window.LiveEdit.panel(); // already running: show the panel again
+        if (!QUIET) window.LiveEdit.panel(); // already running: show the panel again
         return;
     }
 
     const FROM_TAG = !!document.currentScript; // null when pasted into the console
-    const STORE = 'liveedit:changes';
-    const PREFS = 'liveedit:prefs';
+    const STORE = 'liveedit:changes';      // localStorage: your saved changes on this website
+    const SETTINGS = 'liveedit:settings';  // localStorage: panel side and width on this website
+    const OLD_PREFS = 'liveedit:prefs';    // the settings' name before LiveEdit 4.2 (moved automatically)
+    const SCHEMA = 2;                      // version of the saved format, so later versions can read it
     const TYPES = ['text', 'html', 'css', 'attr'];
     const UI_FONT = 'Poppins, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif';
 
@@ -27,8 +32,9 @@
             try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); return true; } catch { return false; }
         },
     };
-    const valid = (c) => c && typeof c.sel === 'string' && TYPES.includes(c.type) && typeof c.page === 'string';
-    const parse = (s) => { try { const v = JSON.parse(s); return Array.isArray(v) ? v.filter(valid) : []; } catch { return []; } };
+    const valid = (c) => !!c && typeof c.sel === 'string' && TYPES.includes(c.type) && typeof c.page === 'string'
+        && (c.type === 'css' || c.type === 'attr' ? typeof c.name === 'string' : true)
+        && (typeof c.value === 'string' || (c.type === 'attr' && c.value === null));
     const keyOf = (c) => [c.page, c.type === 'html' ? 'text' : c.type, c.sel, c.name || ''].join('|');
     const kebab = (k) => (k.startsWith('--') ? k : k.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase()));
     const relevant = (c) => c.page === '*' || c.page === location.pathname;
@@ -40,6 +46,86 @@
         return s.length > n ? s.slice(0, n - 1) + '…' : s;
     };
 
+    // ================================================================ how changes are saved (localStorage)
+    // Saved changes are a readable document (DevTools › Application › Local Storage › "liveedit:changes"):
+    //
+    //   {
+    //     "app": "LiveEdit",
+    //     "schemaVersion": 2,
+    //     "website": "example.com",
+    //     "savedAt": "2026-12-01T15:02:11.123Z",
+    //     "totalChanges": 2,
+    //     "pages": {
+    //       "All pages": [ ...changes shown on every page of the website... ],
+    //       "/pricing": [
+    //         { "time": "2026-12-01T15:01:50.001Z", "element": "Heading", "action": "Text color",
+    //           "type": "style", "selector": "h1", "property": "color", "value": "#dc2626" }
+    //       ]
+    //     }
+    //   }
+    //
+    // type: "text" (plain text), "content" (text with formatting, or moved/copied items), "style" (a CSS property,
+    // in "property"), "attribute" (an HTML attribute, in "attribute"; value null means removed).
+    // "automatic": true marks a change LiveEdit added to make another one work (e.g. removing srcset when an image
+    // is replaced). Changes made in one step share the same "time". Times are UTC (ISO 8601).
+    const ALL_PAGES = 'All pages';
+    const TYPE_NAMES = { text: 'text', html: 'content', css: 'style', attr: 'attribute' };
+    const TYPE_CODES = { text: 'text', content: 'html', style: 'css', attribute: 'attr' };
+
+    function writeChanges(list) {
+        if (!list.length) return null; // nothing saved: no entry at all
+        const pageOf = (c) => (c.page === '*' ? ALL_PAGES : c.page);
+        const pages = {};
+        const sortKey = (k) => (k === ALL_PAGES ? '' : k); // "All pages" first, then each page by its address
+        for (const k of [...new Set(list.map(pageOf))].sort((a, b) => sortKey(a).localeCompare(sortKey(b)))) pages[k] = [];
+        for (const c of list) {
+            const o = {};
+            if (c.t) o.time = new Date(c.t).toISOString();
+            if (c.label) o.element = c.label;
+            if (c.what) o.action = c.what;
+            o.type = TYPE_NAMES[c.type];
+            o.selector = c.sel;
+            if (c.type === 'css') o.property = c.name;
+            if (c.type === 'attr') o.attribute = c.name;
+            o.value = c.value;
+            if (c.aux) o.automatic = true;
+            pages[pageOf(c)].push(o);
+        }
+        return JSON.stringify({
+            app: 'LiveEdit',
+            schemaVersion: SCHEMA,
+            website: location.hostname || 'local file',
+            savedAt: new Date().toISOString(),
+            totalChanges: list.filter((c) => !c.aux).length,
+            pages,
+        }, null, 2);
+    }
+
+    function readChanges(raw) {
+        let data = null;
+        try { data = JSON.parse(raw); } catch { return []; }
+        if (Array.isArray(data)) return data.filter(valid); // saved by LiveEdit 4.1 or older: a plain list
+        if (!data || typeof data !== 'object' || !data.pages || typeof data.pages !== 'object') return [];
+        const list = [];
+        for (const [page, items] of Object.entries(data.pages)) {
+            if (!Array.isArray(items)) continue;
+            for (const o of items) {
+                if (!o || typeof o !== 'object') continue;
+                const c = { page: page === ALL_PAGES ? '*' : page, type: TYPE_CODES[o.type], sel: o.selector };
+                if (c.type === 'css') c.name = o.property;
+                if (c.type === 'attr') c.name = o.attribute;
+                c.value = o.value === undefined ? null : o.value;
+                if (o.element) c.label = String(o.element);
+                if (o.action) c.what = String(o.action);
+                if (o.automatic === true) c.aux = true;
+                const t = Date.parse(o.time);
+                if (!isNaN(t)) c.t = t;
+                if (valid(c)) list.push(c);
+            }
+        }
+        return sortT(list);
+    }
+
     const BADGE = 'background:#4f46e5;color:#fff;padding:2px 6px;border-radius:3px;font-weight:600';
     const log = (msg) => console.log('%cLiveEdit%c ' + msg, BADGE, '');
     const warn = (msg) => console.warn('LiveEdit: ' + msg);
@@ -50,8 +136,10 @@
     const setHTML = (el, html) => { el.innerHTML = ttPolicy ? ttPolicy.createHTML(html) : html; };
 
     // ================================================================ state
-    let savedJSON = JSON.stringify(parse(ls.get(STORE))); // what is saved in the browser
-    let state = JSON.parse(savedJSON);                    // what is on the page now
+    const savedRaw = ls.get(STORE);
+    let savedJSON = JSON.stringify(readChanges(savedRaw)); // what is saved in the browser
+    let state = JSON.parse(savedJSON);                     // what is on the page now
+    if (/^\s*\[/.test(savedRaw || '')) ls.set(STORE, writeChanges(state)); // saved by an older LiveEdit: rewrite it readably
     let allPages = false;
     const isDirty = () => JSON.stringify(state) !== savedJSON;
 
@@ -346,9 +434,8 @@
     // ================================================================ save + download
     function save() {
         if (editing) { editing.blur(); stopEditing(); }
-        const json = JSON.stringify(state);
-        if (!ls.set(STORE, json)) return say('Could not save. This browser blocked storage or it is full.');
-        savedJSON = json;
+        if (!ls.set(STORE, writeChanges(state))) return say('Could not save. This browser blocked storage or it is full.');
+        savedJSON = JSON.stringify(state);
         notify();
         say('Saved in this browser');
     }
@@ -356,7 +443,7 @@
     // Other tabs of the same site update after you save (unless they have unsaved work).
     window.addEventListener('storage', (e) => {
         if (e.key !== STORE || isDirty()) return;
-        savedJSON = JSON.stringify(parse(e.newValue));
+        savedJSON = JSON.stringify(readChanges(e.newValue));
         state = JSON.parse(savedJSON);
         history.length = 0;
         redoStack.length = 0;
@@ -768,8 +855,21 @@ ${font}
     let editBefore = '';
     let pop = null;          // the open popover: { el, anchor, onClose }
     let toastTimer = null;
-    const prefs = Object.assign({ side: 'right', width: 340 }, (() => { try { return JSON.parse(ls.get(PREFS)) || {}; } catch { return {}; } })());
-    const savePrefs = () => ls.set(PREFS, JSON.stringify(prefs));
+    // Panel settings, saved per website as { app, schemaVersion, panelSide, panelWidth } under "liveedit:settings".
+    function loadPrefs() {
+        const read = (k) => { try { const v = JSON.parse(ls.get(k)); return v && typeof v === 'object' ? v : null; } catch { return null; } };
+        const s = read(SETTINGS);
+        const old = s ? null : read(OLD_PREFS) || {};
+        const side = s ? s.panelSide : old.side;
+        const width = Number(s ? s.panelWidth : old.width);
+        return { side: side === 'left' ? 'left' : 'right', width: width > 0 ? width : 340 };
+    }
+    const prefs = loadPrefs();
+    function savePrefs() {
+        ls.set(SETTINGS, JSON.stringify({ app: 'LiveEdit', schemaVersion: SCHEMA, panelSide: prefs.side, panelWidth: Math.round(Number(prefs.width) || 340) }, null, 2));
+        ls.set(OLD_PREFS, null);
+    }
+    if (ls.get(OLD_PREFS) != null) savePrefs(); // settings saved by an older LiveEdit: move them to the new name
     const active = () => !!ui && editMode && !collapsed;
 
     function h(tag, props, ...kids) {
@@ -890,7 +990,7 @@ input::placeholder{color:#94a3b8;opacity:1}
 .field{display:flex;flex-direction:column;gap:7px;min-width:0}
 .flabel{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12.5px;color:#475569;min-height:18px}
 .flabel.mod{color:#4338ca;font-weight:500}
-.reset{font-size:11.5px;color:#4f46e5;font-weight:500}.reset:hover{text-decoration:underline}
+.reset{font-size:11.5px;color:#4f46e5;font-weight:500}.reset:hover{color:#3730a3}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .slider{display:flex;align-items:center;gap:12px}
 .slider input[type=range]{flex:1;min-width:0;-webkit-appearance:none;appearance:none;height:4px;border-radius:999px;background:#e2e8f0;outline:none;cursor:pointer}
@@ -937,7 +1037,7 @@ input::placeholder{color:#94a3b8;opacity:1}
 .bigsw{width:34px;height:34px;border-radius:9px;border:1px solid rgba(15,23,42,.15);flex:0 0 34px;position:relative;overflow:hidden;background:#fff}
 .bigsw.none::after{content:"";position:absolute;left:calc(50% - 1px);top:-8px;bottom:-8px;width:2px;background:#ef4444;transform:rotate(45deg)}
 .textbtn{font-size:12.5px;font-weight:500;color:#4f46e5;padding:2px}
-.textbtn:hover{text-decoration:underline}
+.textbtn:hover{color:#3730a3}
 .pop-title{font-size:13px;font-weight:600;padding:2px 2px 0}
 .form{width:290px;padding:10px;display:flex;flex-direction:column;gap:10px}
 .input{width:100%;height:36px;border:1px solid #e2e8f0;border-radius:9px;padding:0 12px;font-size:13px;outline:none;background:#fff;color:#0f172a}
@@ -2155,7 +2255,7 @@ Console commands (optional):
     }
     Object.defineProperty(LiveEdit, 'changes', { get: () => JSON.parse(JSON.stringify(state)), enumerable: true });
     Object.defineProperty(LiveEdit, 'script', { get: () => buildScript().code, enumerable: false });
-    LiveEdit.version = '4.1.0';
+    LiveEdit.version = '4.2.0';
     window.LiveEdit = LiveEdit;
     if (!('le' in window)) window.le = LiveEdit;
 
@@ -2173,6 +2273,6 @@ Console commands (optional):
     applyAll();
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', applyAll);
     const saved = state.filter(relevant).length;
-    if (!FROM_TAG) openPanel();
-    log((saved ? `applied ${saved} saved change(s). ` : '') + 'Click anything on the page to edit it.');
+    if (!FROM_TAG && !QUIET) openPanel();
+    log((saved ? `applied ${saved} saved change(s). ` : '') + (QUIET ? 'Click the LiveEdit button to edit.' : 'Click anything on the page to edit it.'));
 })();

@@ -216,8 +216,11 @@
         'background-size': 'Background fit', 'background-position': 'Background position', padding: 'Space inside',
         'margin-top': 'Space above', 'margin-bottom': 'Space below', width: 'Width', height: 'Height', 'border-width': 'Border thickness',
         'border-style': 'Border style', 'border-color': 'Border color', 'border-radius': 'Corner roundness', opacity: 'Opacity',
-        'box-shadow': 'Shadow', display: 'Visibility', 'object-fit': 'Image fit',
+        'box-shadow': 'Shadow', display: 'Visibility', 'object-fit': 'Image fit', translate: 'Position',
     };
+    // Moving an item uses the CSS "translate" setting: it is drawn shifted while its place in the page
+    // stays the same, so nothing around it jumps, and Undo or Put back returns it straight away.
+    const MOVE = 'translate';
 
     // ================================================================ applying changes
     const ORIG = new WeakMap();      // element -> original values (for undo / reset)
@@ -241,7 +244,7 @@
         const clone = el.cloneNode(true);
         const pathOf = (node) => {
             const p = [];
-            for (let n = node; n !== el; n = n.parentElement) p.unshift(Array.prototype.indexOf.call(n.parentElement.children, n));
+            for (let n = node; n !== el; n = n.parentElement) p.unshift([...n.parentElement.children].indexOf(n));
             return p;
         };
         const pairs = inside.map((t) => [pathOf(t).reduce((n, i) => (n ? n.children[i] : null), clone), ORIG.get(t)]);
@@ -296,6 +299,8 @@
 
     let observer = null;
     let editing = null;        // element being typed into
+    let drag = null;           // the item being dragged to a new place
+    let swallowClick = false;  // the click that ends a drag must not select or start typing
     let pendingRender = false; // a full re-render waits until typing ends
     let selected = null;
     let selSel = '';
@@ -308,6 +313,7 @@
                 if (isOurs(el)) continue;
                 // never rewrite the text being typed; styles on the typed element itself are fine
                 if (editing && (content ? editing.contains(el) || el.contains(editing) : el !== editing && editing.contains(el))) continue;
+                if (drag && drag.started && el === drag.el && c.name === MOVE) continue; // it follows the mouse until it is dropped
                 try { applyOne(el, c); } catch { /* skip a broken change, keep going */ }
             }
         }
@@ -415,7 +421,7 @@
         } else {
             const added = state.filter((c) => c.t === h.t);
             state = sortT(state.filter((c) => c.t !== h.t).concat(h.replaced));
-            redoStack.push(Object.assign({}, h, { added }));
+            redoStack.push({ ...h, added });
         }
         render();
         notify();
@@ -453,8 +459,7 @@
 
     window.addEventListener('beforeunload', (e) => {
         if (!isDirty()) return;
-        e.preventDefault();
-        e.returnValue = '';
+        e.preventDefault(); // the browser asks "Leave site?"
     });
 
     function buildScript() {
@@ -468,7 +473,7 @@
         }), null, 2).replace(/<\//g, '<\\/');
         const usesPoppins = state.some((c) => c.type === 'css' && /poppins/i.test(String(c.value)));
         const font = usesPoppins // built-in Poppins (no download, so no website can block it)
-            ? `\n  var POPPINS = ${JSON.stringify(POPPINS)};\n  if (window.FontFace && document.fonts && !window.__liveEditFont) {\n    window.__liveEditFont = true;\n    Object.keys(POPPINS).forEach(function (w) {\n      try {\n        var s = atob(POPPINS[w]), b = new Uint8Array(s.length);\n        for (var i = 0; i < s.length; i++) b[i] = s.charCodeAt(i);\n        var f = new FontFace('Poppins', b, { weight: w, style: 'normal' });\n        document.fonts.add(f);\n        f.load()['catch'](function () {});\n      } catch (e) {}\n    });\n  }\n`
+            ? `\n  const POPPINS = ${JSON.stringify(POPPINS)};\n  if (window.FontFace && document.fonts && !window.__liveEditFont) {\n    window.__liveEditFont = true;\n    for (const [weight, b64] of Object.entries(POPPINS)) {\n      try {\n        const face = new FontFace('Poppins', Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0)), { weight, style: 'normal' });\n        document.fonts.add(face);\n        face.load().catch(() => {});\n      } catch { /* the system font is used instead */ }\n    }\n  }\n`
             : '';
         const code = `/* LiveEdit changes for ${host} (${state.length} change${state.length === 1 ? '' : 's'}, ${new Date().toISOString().slice(0, 10)})
  *
@@ -476,19 +481,17 @@
  * To publish them for every visitor: upload this file to the site and add before </body>:
  *     <script src="/${file}"></script>
  */
-(function () {
-  var changes = ${data};
+(() => {
+  const changes = ${data};
 ${font}
-  var observer = null;
-  function apply() {
-    var path = location.pathname;
-    for (var i = 0; i < changes.length; i++) {
-      var c = changes[i];
+  let timer = null;
+  const apply = () => {
+    const path = location.pathname;
+    for (const c of changes) {
       if (c.page !== '*' && c.page !== path) continue;
-      var els;
-      try { els = document.querySelectorAll(c.sel); } catch (e) { continue; }
-      for (var j = 0; j < els.length; j++) {
-        var el = els[j];
+      let els;
+      try { els = document.querySelectorAll(c.sel); } catch { continue; }
+      for (const el of els) {
         try {
           if (c.type === 'text') {
             if (el.textContent !== c.value) el.textContent = c.value;
@@ -506,19 +509,17 @@ ${font}
             if (c.value === null) { if (el.hasAttribute(c.name)) el.removeAttribute(c.name); }
             else if (el.getAttribute(c.name) !== c.value) el.setAttribute(c.name, c.value);
           }
-        } catch (e) { /* skip */ }
+        } catch { /* skip */ }
       }
     }
-    if (observer) observer.takeRecords();
-  }
+    observer.takeRecords(); // ignore the changes we just made ourselves
+  };
 
-  var timer = null;
-  if (window.MutationObserver) {
-    observer = new MutationObserver(function () { clearTimeout(timer); timer = setTimeout(apply, 30); });
-  }
+  // The website redraws something? Put the changes back.
+  const observer = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(apply, 30); });
   apply();
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', apply);
-  if (observer) observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+  observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
 })();
 `;
         return { file, code };
@@ -933,6 +934,9 @@ input::placeholder{color:#94a3b8;opacity:1}
 .tbtn:hover{background:#f1f5f9;color:#0f172a}
 .tbtn.on{background:#eef2ff;color:#4338ca}
 .tbtn:disabled{opacity:.35;cursor:default;background:none}
+.tbtn.grab{cursor:grab;touch-action:none}
+.tb.away{opacity:0;pointer-events:none}
+.cover{position:fixed;inset:0;z-index:2147483645;cursor:grabbing}
 .tbtn.danger{color:#dc2626}.tbtn.danger:hover{background:#fef2f2}
 .tbtn.name{font-weight:600;color:#0f172a;gap:8px}
 .tbtn.b{font-weight:700;font-size:14px}.tbtn.i{font-style:italic;font-size:14px}.tbtn.u{text-decoration:underline;font-size:14px}
@@ -993,8 +997,8 @@ input::placeholder{color:#94a3b8;opacity:1}
 .reset{font-size:11.5px;color:#4f46e5;font-weight:500}.reset:hover{color:#3730a3}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .slider{display:flex;align-items:center;gap:12px}
-.slider input[type=range]{flex:1;min-width:0;-webkit-appearance:none;appearance:none;height:4px;border-radius:999px;background:#e2e8f0;outline:none;cursor:pointer}
-.slider input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:#fff;border:2px solid #4f46e5;box-shadow:0 1px 3px rgba(15,23,42,.2)}
+.slider input[type=range]{flex:1;min-width:0;appearance:none;height:4px;border-radius:999px;background:#e2e8f0;outline:none;cursor:pointer}
+.slider input[type=range]::-webkit-slider-thumb{appearance:none;width:16px;height:16px;border-radius:50%;background:#fff;border:2px solid #4f46e5;box-shadow:0 1px 3px rgba(15,23,42,.2)}
 .slider input[type=range]::-moz-range-thumb{width:12px;height:12px;border-radius:50%;background:#fff;border:2px solid #4f46e5}
 .slider input[type=range]:focus-visible::-webkit-slider-thumb{box-shadow:0 0 0 4px rgba(79,70,229,.2)}
 .num{display:flex;align-items:center;gap:3px;width:72px;height:32px;padding:0 9px;border:1px solid #e2e8f0;border-radius:8px;flex:0 0 72px;cursor:text}
@@ -1099,6 +1103,7 @@ input::placeholder{color:#94a3b8;opacity:1}
         const hover = h('div', { class: 'box hover hidden' }, hoverTag);
         const picked = h('div', { class: 'box picked hidden' });
         const toolbar = h('div', { class: 'tb hidden' });
+        const cover = h('div', { class: 'cover hidden' }); // over the page while dragging, so the site doesn't react
         toolbar.addEventListener('mousedown', (e) => { if (!e.target.closest('input')) e.preventDefault(); }); // keep typing focus
         const sideSeg = h('div', { class: 'seg' });
         const editSwitch = h('button', { class: 'switch', role: 'switch', title: 'Turn editing on or off', onclick: () => setEditMode(!editMode) }, h('span', { class: 'knob' }));
@@ -1140,11 +1145,11 @@ input::placeholder{color:#94a3b8;opacity:1}
             if (pop && !pop.el.contains(e.target) && !pop.anchor.contains(e.target)) closePopover();
         });
 
-        root.append(hover, picked, toolbar, panel, edge, toast);
+        root.append(hover, picked, toolbar, cover, panel, edge, toast);
         document.documentElement.append(host);
         initResize(handle);
         return {
-            host, root, panel, edge, hover, hoverTag, picked, toolbar, sideSeg, editSwitch, editTitle, editText,
+            host, root, panel, edge, hover, hoverTag, picked, toolbar, cover, sideSeg, editSwitch, editTitle, editText,
             tabs, body, status, btnSave, btnUndo, btnRedo, btnReset, btnDownload, toast,
         };
     }
@@ -1502,7 +1507,12 @@ input::placeholder{color:#94a3b8;opacity:1}
             if (bgUrls.length) items.push(btn('Download image', () => downloadImages(bgUrls.map((url) => ({ url, el }))), '', 'Download the background image'));
         }
         if (!isBody) {
-            items.push(sep(),
+            // hold and drag to place it anywhere (also works while typing in it)
+            const moveBtn = btn('Move', () => say('Hold Move and drag to place it anywhere. Arrow keys move it a little.'), 'grab', 'Hold and drag to move it anywhere');
+            moveBtn.addEventListener('pointerdown', (e) => {
+                if (e.button === 0 && !drag) drag = { el, p0x: e.clientX, p0y: e.clientY, started: false };
+            });
+            items.push(sep(), moveBtn,
                 btn('Up', () => move(el, -1), '', 'Move up', !el.previousElementSibling),
                 btn('Down', () => move(el, 1), '', 'Move down', !el.nextElementSibling),
                 btn('Duplicate', () => duplicate(el), '', 'Make a copy'),
@@ -1629,6 +1639,216 @@ input::placeholder{color:#94a3b8;opacity:1}
         }, dir < 0 ? 'Moved up' : 'Moved down', nameOf(el));
     }
 
+    // ---------------------------------------------------------------- moving things anywhere
+    // "calc(-50% + 4px) 10px" -> ['calc(-50% + 4px)', '10px'] (split on spaces outside brackets)
+    function splitTop(s) {
+        const out = [];
+        let depth = 0;
+        let cur = '';
+        for (const ch of String(s).trim()) {
+            if (ch === '(') depth++;
+            else if (ch === ')') depth--;
+            if (!depth && /\s/.test(ch)) { if (cur) out.push(cur); cur = ''; } else cur += ch;
+        }
+        if (cur) out.push(cur);
+        return out;
+    }
+
+    // How far the item is shifted now, per direction: the website's own shift (kept as it is) plus ours in px.
+    function readMove(el, sel) {
+        const own = mine(MOVE, sel);
+        const raw = own ? own.value : getComputedStyle(el).translate;
+        const parts = !raw || raw === 'none' ? [] : splitTop(raw);
+        const axis = (p) => {
+            let m = /^(-?[\d.]+(?:e-?\d+)?)(px)?$/i.exec(p || '0');
+            if (m) return { base: '', px: parseFloat(m[1]) || 0 };
+            m = /^calc\((.+) \+ (-?[\d.]+)px\)$/.exec(p);
+            if (m) return { base: m[1], px: parseFloat(m[2]) || 0 };
+            return { base: p, px: 0 }; // e.g. "-50%": the site centers it this way, keep that
+        };
+        return { x: axis(parts[0]), y: axis(parts[1]), z: parts[2] || '' };
+    }
+
+    function moveValue(m, x, y) {
+        const one = (a, v) => (a.base ? `calc(${a.base} + ${Math.round(v)}px)` : `${Math.round(v)}px`);
+        return [one(m.x, x), one(m.y, y), m.z].filter(Boolean).join(' ');
+    }
+
+    const keepStyle = (el, name) => [el.style.getPropertyValue(name), el.style.getPropertyPriority(name)];
+    function putStyle(el, name, [value, prio]) {
+        if (value) el.style.setProperty(name, value, prio);
+        else el.style.removeProperty(name);
+        if (el.getAttribute('style') === '') el.removeAttribute('style');
+    }
+
+    function isFixed(el) {
+        for (let n = el; n && n.nodeType === 1; n = n.parentElement) if (getComputedStyle(n).position === 'fixed') return true;
+        return false;
+    }
+
+    // Checks that the item can move and how far it goes per pixel (zoomed or scaled areas differ).
+    // Leaves the item exactly as it was. Returns null if it can't move.
+    function prepareMove(el, sel) {
+        if (!el || !el.isConnected || !el.style || el === document.body || el === document.documentElement) return null;
+        const m = readMove(el, sel);
+        const before = { move: keepStyle(el, MOVE), display: keepStyle(el, 'display'), transition: keepStyle(el, 'transition') };
+        el.style.setProperty('transition', 'none', 'important'); // measure without the website's animations
+        const TEST = 64;
+        const measure = () => {
+            const a = el.getBoundingClientRect();
+            el.style.setProperty(MOVE, moveValue(m, m.x.px + TEST, m.y.px + TEST), 'important');
+            const b = el.getBoundingClientRect();
+            putStyle(el, MOVE, before.move);
+            return [(b.left - a.left) / TEST, (b.top - a.top) / TEST];
+        };
+        let [sx, sy] = measure();
+        const ok = () => Math.abs(sx) > 0.02 && Math.abs(sy) > 0.02;
+        const extra = [];
+        if (!ok() && getComputedStyle(el).display === 'inline') {
+            // a link or a few words inside a sentence can only move as their own little box
+            el.style.setProperty('display', 'inline-block', 'important');
+            [sx, sy] = measure();
+            putStyle(el, 'display', before.display);
+            if (ok()) extra.push({ ...cssChange(el, sel, 'display', 'inline-block'), aux: true });
+        }
+        el.getBoundingClientRect(); // the browser takes in the restored values before its animations come back
+        putStyle(el, 'transition', before.transition);
+        return ok() ? { m, sx, sy, extra } : null;
+    }
+
+    const cantMove = (el) => say(nameOf(el) + ' can’t be moved. Try the area around it.');
+    const moveChange = (el, sel, value) => ({ ...cssChange(el, sel, MOVE, value), what: 'Moved' });
+
+    function startDrag() {
+        const d = drag;
+        const el = d.el;
+        if (editing) { editing.blur(); stopEditing(); }
+        if (el !== selected) select(el);
+        if (selected !== el) return false;
+        closePopover();
+        const info = prepareMove(el, selSel);
+        if (!info) { cantMove(el); return false; }
+        d.sel = selSel;
+        d.m = info.m;
+        d.sx = info.sx;
+        d.sy = info.sy;
+        d.extra = info.extra;
+        d.x = d.x0 = info.m.x.px;
+        d.y = d.y0 = info.m.y.px;
+        d.before = { move: keepStyle(el, MOVE), display: keepStyle(el, 'display'), transition: keepStyle(el, 'transition') };
+        remember(el, { type: 'css', name: MOVE }); // the original, for Undo and Put back
+        for (const c of info.extra) { remember(el, c); el.style.setProperty(c.name, c.value, 'important'); }
+        el.style.setProperty('transition', 'none', 'important'); // follow the mouse without delay
+        const r = el.getBoundingClientRect();
+        d.L0 = r.left;
+        d.T0 = r.top;
+        d.fixed = isFixed(el);
+        d.started = true;
+        ui.cover.classList.remove('hidden');
+        ui.toolbar.classList.add('away');
+        d.raf = requestAnimationFrame(autoScroll);
+        return true;
+    }
+
+    // Put the item under the mouse. Measuring each time keeps it there even if the page scrolls meanwhile.
+    function dragTo() {
+        const d = drag;
+        if (!d || !d.started || !d.last) return;
+        const { x, y, shift } = d.last;
+        const dx = x - d.p0x;
+        const dy = y - d.p0y;
+        const lockY = shift && Math.abs(dx) >= Math.abs(dy); // Shift: straight across or straight up/down
+        const lockX = shift && !lockY;
+        const r = d.el.getBoundingClientRect();
+        d.x = lockX ? d.x0 : Math.round(d.x) + (d.L0 + dx - r.left) / d.sx;
+        d.y = lockY ? d.y0 : Math.round(d.y) + (d.T0 + dy - r.top) / d.sy;
+        d.el.style.setProperty(MOVE, moveValue(d.m, d.x, d.y), 'important');
+    }
+
+    // Near the top or bottom edge, the page scrolls so the item can go anywhere on it.
+    function autoScroll() {
+        const d = drag;
+        if (!d || !d.started) return;
+        if (d.last && !d.fixed) {
+            const EDGE = 48;
+            const y = d.last.y;
+            const v = y < EDGE ? y - EDGE : y > innerHeight - EDGE ? y - (innerHeight - EDGE) : 0;
+            if (v) {
+                const by = Math.round(v / 3);
+                try { window.scrollBy({ top: by, behavior: 'instant' }); } catch { window.scrollBy(0, by); }
+                dragTo();
+            }
+        }
+        d.raf = requestAnimationFrame(autoScroll);
+    }
+
+    function endDrag(cancel) {
+        const d = drag;
+        drag = null;
+        if (!d || !d.started) return;
+        cancelAnimationFrame(d.raf);
+        if (ui) { ui.cover.classList.add('hidden'); ui.toolbar.classList.remove('away'); }
+        swallowClick = true;
+        const el = d.el;
+        const same = Math.round(d.x) === Math.round(d.x0) && Math.round(d.y) === Math.round(d.y0);
+        if (cancel || same) {
+            putStyle(el, MOVE, d.before.move);
+            putStyle(el, 'display', d.before.display);
+        }
+        el.getBoundingClientRect(); // the browser takes in the new place before its animations come back
+        putStyle(el, 'transition', d.before.transition);
+        if (cancel || same) { renderToolbar(); return; }
+        commit([moveChange(el, d.sel, moveValue(d.m, d.x, d.y)), ...d.extra], null);
+    }
+
+    // Arrow keys: move the selected item a little (Shift: more). Presses in a row are one undo step.
+    function nudge(dx, dy) {
+        const el = selected;
+        const info = prepareMove(el, selSel);
+        if (!info) { cantMove(el); return; }
+        uiCommit([moveChange(el, selSel, moveValue(info.m, info.m.x.px + dx, info.m.y.px + dy)), ...info.extra], 'nudge:' + session, { sidebar: true });
+    }
+
+    function resetMove() {
+        removeWhere((c) => relevant(c) && c.type === 'css' && c.sel === selSel
+            && (c.name === MOVE || (c.name === 'display' && c.aux && c.value === 'inline-block')), 'Back in its place', true);
+    }
+
+    // Press on anything and drag it. Pressing inside the selected item drags the selected item.
+    function onDragDown(e) {
+        if (drag) endDrag(false); // a drag whose release never arrived
+        swallowClick = false;
+        if (e.button !== 0 || e.pointerType === 'touch' || !active() || isOurs(e.target)) return;
+        if (editing && editing.contains(e.target)) return; // selecting words while typing
+        let el = selected && selected !== document.body && selected.contains(e.target) ? selected : e.target;
+        while (el.ownerSVGElement) el = el.ownerSVGElement; // a whole icon, not one line of it
+        if (el.tagName === 'PICTURE' || el.tagName === 'SOURCE') el = (el.tagName === 'SOURCE' ? el.parentElement : el).querySelector('img') || el;
+        if (el === document.body || el === document.documentElement) return;
+        drag = { el, p0x: e.clientX, p0y: e.clientY, started: false };
+    }
+
+    function onDragMove(e) {
+        const d = drag;
+        if (!d) return;
+        if (!(e.buttons & 1)) { endDrag(false); return; } // released outside the window
+        if (!d.started) {
+            if (Math.hypot(e.clientX - d.p0x, e.clientY - d.p0y) < 5) return; // still a click
+            if (!startDrag()) { drag = null; swallowClick = true; return; }
+        }
+        e.preventDefault();
+        d.last = { x: e.clientX, y: e.clientY, shift: e.shiftKey };
+        dragTo();
+    }
+
+    function onDragUp(e) {
+        if (!drag) return;
+        if (drag.started) { e.preventDefault(); endDrag(e.type === 'pointercancel'); } else drag = null;
+    }
+
+    const onDragScroll = () => { if (drag && drag.started) dragTo(); };
+    // no built-in "drag a copy of the picture/link" while editing: dragging moves the item instead
+    const onNativeDrag = (e) => { if (active() && !isOurs(e.target) && !(editing && editing.contains(e.target))) e.preventDefault(); };
+
     function deleteSelected() {
         const el = selected;
         if (!el || el === document.body) return;
@@ -1696,7 +1916,7 @@ input::placeholder{color:#94a3b8;opacity:1}
             h('div', {}, editMode ? 'Your changes are only visible in this browser.' : 'Turn editing on to start changing the page.'),
             h('div', { class: 'tips' },
                 tip(1, 'Change text', 'Click any text on the page and start typing.'),
-                tip(2, 'Style, move or delete', 'Use the bar that appears above the selected item.'),
+                tip(2, 'Style, move or delete', 'Use the bar above the selected item, or drag anything to place it anywhere.'),
                 tip(3, 'Fine-tune the design', 'Colors, spacing, borders and more appear here.'),
                 tip(4, 'Download images', 'The Images tab lists every picture on the page.'),
                 tip(5, 'Keep your work', 'Save keeps it in this browser. Download script lets you reuse it.')));
@@ -1868,6 +2088,35 @@ input::placeholder{color:#94a3b8;opacity:1}
                 field('Width', 'width', slider(Math.round(el.getBoundingClientRect().width), { min: 0, max: Math.max(400, pageW) })),
                 field('Height', 'height', slider(Math.round(el.getBoundingClientRect().height), { min: 0, max: Math.max(600, innerHeight * 1.5) }))));
 
+            // where it is, compared with its own place in the page
+            const mv = readMove(el, selSel);
+            const range = Math.max(1000, pageW);
+            const labels = [];
+            const putBack = h('button', { class: 'btn sm', title: 'Back to its own place', onclick: () => resetMove() }, 'Put back');
+            const markMoved = () => {
+                const moved = !!mine(MOVE);
+                for (const l of labels) l.classList.toggle('mod', moved);
+                putBack.classList.toggle('hidden', !moved);
+            };
+            const posField = (label, value, axis) => {
+                const lab = h('div', { class: 'flabel' }, h('span', {}, label));
+                labels.push(lab);
+                return h('div', { class: 'field' }, lab, slider(Math.round(value), { min: -range, max: range })((v) => {
+                    const info = prepareMove(el, selSel);
+                    if (!info) { cantMove(el); return; }
+                    const n = parseFloat(v) || 0;
+                    const value = moveValue(info.m, axis === 'x' ? n : info.m.x.px, axis === 'y' ? n : info.m.y.px);
+                    uiCommit([moveChange(el, selSel, value), ...info.extra], 'move:' + session + ':' + axis);
+                    markMoved();
+                }));
+            };
+            out.push(section('Position',
+                h('div', { class: 'two' }, posField('Left / right', mv.x.px, 'x'), posField('Up / down', mv.y.px, 'y')),
+                h('div', { class: 'row' },
+                    h('div', { class: 'hint grow' }, 'Or drag it on the page to place it anywhere.'),
+                    putBack)));
+            markMoved();
+
             const bw = num('border-top-width');
             const bstyle = val('border-top-style');
             out.push(section('Border',
@@ -1921,7 +2170,7 @@ input::placeholder{color:#94a3b8;opacity:1}
             let text = what;
             if ((main.type === 'text' || main.type === 'html') && !/^(Duplicated|Moved)/.test(main.what || '')) text += ': “' + short(main.value, 40) + '”';
             else if (isColor) text += ': ' + (toHex(main.value) ? toHex(main.value).toUpperCase() : 'None');
-            else if (main.type === 'css' && main.name !== 'display') text += ': ' + friendlyValue(main);
+            else if (main.type === 'css' && main.name !== 'display' && main.name !== MOVE) text += ': ' + friendlyValue(main);
             detail.push(h('span', {}, text));
             return h('div', {
                 class: 'item',
@@ -2005,11 +2254,8 @@ input::placeholder{color:#94a3b8;opacity:1}
     function placeCaret(x, y) {
         try {
             let range = null;
-            if (document.caretRangeFromPoint) range = document.caretRangeFromPoint(x, y);
-            else if (document.caretPositionFromPoint) {
-                const p = document.caretPositionFromPoint(x, y);
-                if (p) { range = document.createRange(); range.setStart(p.offsetNode, p.offset); }
-            }
+            const p = document.caretPositionFromPoint && document.caretPositionFromPoint(x, y);
+            if (p) { range = document.createRange(); range.setStart(p.offsetNode, p.offset); }
             if (range) { const s = getSelection(); s.removeAllRanges(); s.addRange(range); }
         } catch { /* caret goes to the start */ }
     }
@@ -2051,6 +2297,11 @@ input::placeholder{color:#94a3b8;opacity:1}
     }
 
     function onClick(e) {
+        if (swallowClick) { // this click only ends a drag
+            swallowClick = false;
+            if (!isOurs(e.target)) { e.preventDefault(); e.stopPropagation(); }
+            return;
+        }
         if (!active() || isOurs(e.target)) return;
         const el = e.target;
         e.preventDefault(); // don't follow links or submit forms while editing
@@ -2067,6 +2318,13 @@ input::placeholder{color:#94a3b8;opacity:1}
 
     function onKey(e) {
         if (!ui) return;
+        if (drag && drag.started) { // while dragging: Esc puts it back, Shift keeps it straight
+            e.preventDefault();
+            e.stopPropagation();
+            if (e.key === 'Escape') endDrag(true);
+            else if (e.key === 'Shift' && drag.last) { drag.last.shift = true; dragTo(); }
+            return;
+        }
         if (e.key === 'Escape') {
             if (pop) { e.preventDefault(); closePopover(); return; }
             if (!active()) return;
@@ -2081,9 +2339,22 @@ input::placeholder{color:#94a3b8;opacity:1}
         if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); e.stopPropagation(); if (e.shiftKey) redo(); else undo(); }
         else if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); e.stopPropagation(); redo(); }
         else if (e.key === 'Delete' && selected && selected !== document.body) { e.preventDefault(); e.stopPropagation(); deleteSelected(); }
+        else if (ARROWS[e.key] && selected && selected !== document.body && !isDeleted(selSel) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            e.preventDefault();
+            e.stopPropagation();
+            const step = e.shiftKey ? 10 : 1;
+            nudge(ARROWS[e.key][0] * step, ARROWS[e.key][1] * step);
+        }
     }
+    const ARROWS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
 
     const LISTENERS = [
+        [window, 'pointerdown', onDragDown],
+        [window, 'pointermove', onDragMove],
+        [window, 'pointerup', onDragUp],
+        [window, 'pointercancel', onDragUp],
+        [window, 'scroll', onDragScroll],
+        [window, 'dragstart', onNativeDrag],
         [window, 'mouseover', onOver],
         [window, 'pointerdown', onPress],
         [window, 'mousedown', onPress],
@@ -2109,7 +2380,7 @@ input::placeholder{color:#94a3b8;opacity:1}
     function tick() {
         if (!ui) return;
         const on = active();
-        const hv = on && hovered && hovered !== selected && hovered.isConnected ? hovered : null;
+        const hv = on && !(drag && drag.started) && hovered && hovered !== selected && hovered.isConnected ? hovered : null;
         if (place(ui.hover, hv)) {
             const n = nameOf(hv);
             if (ui.hoverTag.textContent !== n) ui.hoverTag.textContent = n;
@@ -2127,6 +2398,7 @@ input::placeholder{color:#94a3b8;opacity:1}
         if (!ui) return;
         editMode = !!on;
         if (!editMode) {
+            endDrag(true);
             if (editing) { editing.blur(); stopEditing(); }
             closePopover();
             selected = null;
@@ -2155,6 +2427,7 @@ input::placeholder{color:#94a3b8;opacity:1}
 
     function closePanel() {
         if (!ui) return;
+        endDrag(true);
         if (editing) { editing.blur(); stopEditing(); }
         closePopover();
         for (const [target, type, fn] of LISTENERS) target.removeEventListener(type, fn, true);
@@ -2171,6 +2444,7 @@ input::placeholder{color:#94a3b8;opacity:1}
         if (!ui) return;
         collapsed = yes;
         if (yes) {
+            endDrag(true);
             if (editing) { editing.blur(); stopEditing(); }
             closePopover();
             hovered = null;
